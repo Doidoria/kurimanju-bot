@@ -14,8 +14,12 @@ const CHECK_INTERVAL_MS = 20_000;
 
 let timer: NodeJS.Timeout | null = null;
 
-/** 설정 문서 반영 전 중복 전송을 막는 메모리 기록 (guildId → 날짜) */
-const sentToday = new Map<string, string>();
+/** 설정 문서 반영 전 중복 전송을 막는 메모리 기록 (guildId → "날짜 시각") — 시각을 바꾸면 같은 날 다시 보낼 수 있음 */
+const sentKeys = new Map<string, string>();
+
+function sentKey(date: string, time: string): string {
+  return `${date} ${time}`;
+}
 const sending = new Set<string>();
 
 /** @everyone/@here가 있을 때만 전체 멘션 허용 (역할·유저 멘션은 막음) */
@@ -44,7 +48,7 @@ async function sendNotice(guild: Guild, date: string): Promise<void> {
   }
 
   // 전송 전에 기록 → 전송 중 재시작·오류가 나도 같은 날 두 번 가지 않게 (대신 실패 시 그날은 누락)
-  sentToday.set(guild.id, date);
+  sentKeys.set(guild.id, sentKey(date, dailyNotice.time));
   await updateGuildSettings(guild.id, { dailyNotice: { lastSentDate: date } });
 
   await channel.send({
@@ -63,7 +67,7 @@ function tick(client: Client): void {
 
     const date = dueDate(dailyNotice.time, now);
     if (!date) continue;
-    if (dailyNotice.lastSentDate === date || sentToday.get(guild.id) === date) continue;
+    if (dailyNotice.lastSentDate === date || sentKeys.get(guild.id) === sentKey(date, dailyNotice.time)) continue;
     if (sending.has(guild.id)) continue;
 
     sending.add(guild.id);
