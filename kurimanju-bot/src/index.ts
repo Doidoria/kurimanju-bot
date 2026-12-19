@@ -3,6 +3,7 @@ import { client } from './lib/client';
 import { registerEvents } from './events';
 import { unsubscribeAllGuildSettings } from './services/guildSettings';
 import { stopDailyNoticeScheduler } from './services/dailyNotice';
+import { stopWeeklyPollScheduler } from './services/weeklyPoll';
 
 registerEvents(client);
 
@@ -18,6 +19,7 @@ async function shutdown(signal: string): Promise<void> {
   console.log(`[shutdown] ${signal} 수신, 종료합니다`);
   try {
     stopDailyNoticeScheduler();
+    stopWeeklyPollScheduler();
     unsubscribeAllGuildSettings();
     await client.destroy();
   } finally {

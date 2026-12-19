@@ -14,6 +14,7 @@ export const FEATURES = {
   nickname: { ko: '별명 변경', en: 'Nickname change', usesChannel: true },
   welcome: { ko: '입장 인사', en: 'Welcome message', usesChannel: true },
   dailyNotice: { ko: '매일 알림', en: 'Daily notice', usesChannel: true },
+  weeklyPoll: { ko: '주간 투표', en: 'Weekly poll', usesChannel: true },
 } as const satisfies Record<string, FeatureMeta>;
 
 export type FeatureKey = keyof typeof FEATURES;
@@ -63,6 +64,27 @@ export function parseNoticeTime(value: string): string | null {
   return `${match[1].padStart(2, '0')}:${match[2]}`;
 }
 
+/**
+ * 주간 투표 (디스코드 기본 투표)
+ * - 질문 300자, 선택지 55자·최대 10개, 기간 1~768시간(32일) — 디스코드 API 제한
+ * - 질문·문구의 {date} / {date+N}: 투표를 올리는 날(+N일)을 "11.21 (토)" 형식으로
+ * - 문구의 {channel}: 투표 채널 멘션
+ */
+export const POLL_QUESTION_MAX = 300;
+export const POLL_ANSWER_MAX = 55;
+export const POLL_ANSWERS_MAX = 10;
+export const POLL_DURATION_MAX_HOURS = 768;
+export const MAX_POLL_MESSAGE_LENGTH = 1000;
+export const DEFAULT_WEEKLY_POLL = {
+  dayOfWeek: 0, // 일요일
+  time: '15:00',
+  question: "{date+6} '7~10시' 점령전 참여 시간 투표",
+  answers: ['19:00 ~ 20:30', '20:30 ~ 22:00', '아무때나 가능'],
+  durationHours: 144, // 6일
+  allowMultiselect: true,
+  message: '@everyone\n\n{channel} 이번주 점령전 하실분 투표 부탁드립니다.',
+} as const;
+
 /** 환영 문구 최대 길이 */
 export const MAX_WELCOME_MESSAGE_LENGTH = 500;
 
@@ -87,6 +109,21 @@ export interface GuildSettings {
     /** 마지막으로 보낸 날짜 (YYYY-MM-DD) — 재시작 시 중복 전송 방지 */
     lastSentDate: string | null;
   };
+  weeklyPoll: {
+    enabled: boolean;
+    channelId: string | null;
+    /** 0=일 ~ 6=토 */
+    dayOfWeek: number;
+    /** Asia/Seoul 기준 "HH:MM" */
+    time: string;
+    question: string;
+    answers: string[];
+    durationHours: number;
+    allowMultiselect: boolean;
+    /** 투표와 함께 보낼 문구, 빈 문자열이면 투표만 */
+    message: string;
+    lastSentDate: string | null;
+  };
 }
 
 /** set(..., { merge: true })에 넘길 부분 업데이트 */
@@ -102,6 +139,18 @@ export function defaultSettings(): GuildSettings {
       channelId: null,
       time: DEFAULT_DAILY_NOTICE_TIME,
       message: DEFAULT_DAILY_NOTICE_MESSAGE,
+      lastSentDate: null,
+    },
+    weeklyPoll: {
+      enabled: false,
+      channelId: null,
+      dayOfWeek: DEFAULT_WEEKLY_POLL.dayOfWeek,
+      time: DEFAULT_WEEKLY_POLL.time,
+      question: DEFAULT_WEEKLY_POLL.question,
+      answers: [...DEFAULT_WEEKLY_POLL.answers],
+      durationHours: DEFAULT_WEEKLY_POLL.durationHours,
+      allowMultiselect: DEFAULT_WEEKLY_POLL.allowMultiselect,
+      message: DEFAULT_WEEKLY_POLL.message,
       lastSentDate: null,
     },
   };
@@ -136,6 +185,26 @@ function readBackgroundFile(value: unknown): string | null {
   return typeof value === 'string' && /^\d{17,20}\.png$/.test(value) ? value : null;
 }
 
+function readDateString(value: unknown): string | null {
+  return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value) ? value : null;
+}
+
+function readInt(value: unknown, min: number, max: number, fallback: number): number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= min && value <= max
+    ? value
+    : fallback;
+}
+
+function readPollAnswers(value: unknown, fallback: readonly string[]): string[] {
+  if (!Array.isArray(value)) return [...fallback];
+  const answers = value
+    .filter((v): v is string => typeof v === 'string')
+    .map((v) => v.trim())
+    .filter((v) => v.length > 0 && v.length <= POLL_ANSWER_MAX)
+    .slice(0, POLL_ANSWERS_MAX);
+  return answers.length > 0 ? answers : [...fallback];
+}
+
 function section(raw: Record<string, unknown>, key: string): Record<string, unknown> {
   const value = raw[key];
   return isRecord(value) ? value : {};
@@ -152,6 +221,7 @@ export function normalizeSettings(raw: unknown): GuildSettings {
   const nick = section(raw, 'nickname');
   const welcome = section(raw, 'welcome');
   const notice = section(raw, 'dailyNotice');
+  const poll = section(raw, 'weeklyPoll');
 
   return {
     emojiEnlarge: {
@@ -181,6 +251,19 @@ export function normalizeSettings(raw: unknown): GuildSettings {
         typeof notice.lastSentDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(notice.lastSentDate)
           ? notice.lastSentDate
           : null,
+    },
+    weeklyPoll: {
+      enabled: readBool(poll.enabled, d.weeklyPoll.enabled),
+      channelId: readSnowflake(poll.channelId),
+      dayOfWeek: readInt(poll.dayOfWeek, 0, 6, d.weeklyPoll.dayOfWeek),
+      time: (typeof poll.time === 'string' ? parseNoticeTime(poll.time) : null) ?? d.weeklyPoll.time,
+      question: readText(poll.question, POLL_QUESTION_MAX) ?? d.weeklyPoll.question,
+      answers: readPollAnswers(poll.answers, d.weeklyPoll.answers),
+      durationHours: readInt(poll.durationHours, 1, POLL_DURATION_MAX_HOURS, d.weeklyPoll.durationHours),
+      allowMultiselect: readBool(poll.allowMultiselect, d.weeklyPoll.allowMultiselect),
+      // 빈 문자열은 "문구 없이 투표만"이라 readText(null 처리)를 쓰지 않음
+      message: typeof poll.message === 'string' ? poll.message.trim().slice(0, MAX_POLL_MESSAGE_LENGTH) : d.weeklyPoll.message,
+      lastSentDate: readDateString(poll.lastSentDate),
     },
   };
 }

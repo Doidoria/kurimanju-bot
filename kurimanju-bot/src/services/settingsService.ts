@@ -9,6 +9,13 @@ import {
 } from 'discord.js';
 import { getGuildSettings, updateGuildSettings } from './guildSettings';
 import { deleteBackground, saveBackground } from './welcomeBackground';
+import { addDays, formatKoreanShortDate, timeToMinutes, weekdayKo } from '../lib/time';
+import {
+  nextPollDate,
+  renderPollMessage,
+  renderPollQuestion,
+  sendWeeklyPoll,
+} from './weeklyPoll';
 import {
   DEFAULT_WELCOME_MESSAGE,
   WELCOME_PLACEHOLDERS,
@@ -28,6 +35,11 @@ import {
   MAX_DAILY_NOTICE_LENGTH,
   DEFAULT_DAILY_NOTICE_MESSAGE,
   parseNoticeTime,
+  DEFAULT_WEEKLY_POLL,
+  MAX_POLL_MESSAGE_LENGTH,
+  POLL_ANSWER_MAX,
+  POLL_ANSWERS_MAX,
+  POLL_QUESTION_MAX,
   type BackgroundStyle,
   type ChannelFeatureKey,
   type FeatureKey,
@@ -60,6 +72,12 @@ const CHANNEL_PERMISSIONS: Record<ChannelFeatureKey, readonly PermissionRequirem
     { flag: PermissionFlagsBits.SendMessages, label: '메시지 보내기' },
     { flag: PermissionFlagsBits.MentionEveryone, label: '@everyone, @here, 모든 역할 멘션하기' },
   ],
+  weeklyPoll: [
+    { flag: PermissionFlagsBits.ViewChannel, label: '채널 보기' },
+    { flag: PermissionFlagsBits.SendMessages, label: '메시지 보내기' },
+    { flag: PermissionFlagsBits.SendPolls, label: '투표 만들기' },
+    { flag: PermissionFlagsBits.MentionEveryone, label: '@everyone, @here, 모든 역할 멘션하기' },
+  ],
 };
 
 /** 기능별로 봇에게 필요한 서버 권한 */
@@ -71,6 +89,7 @@ const GUILD_PERMISSIONS: Record<FeatureKey, readonly PermissionRequirement[]> = 
   nickname: [{ flag: PermissionFlagsBits.ManageNicknames, label: '별명 관리' }],
   welcome: [],
   dailyNotice: [],
+  weeklyPoll: [],
 };
 
 function channelIdOf(settings: GuildSettings, feature: FeatureKey): string | null {
@@ -95,6 +114,11 @@ export function buildSettingsEmbed(guild: Guild): EmbedBuilder {
     const channel = channelId ? `<#${channelId}>` : '미지정';
     const line = `**${meta.ko}** — ${status} · 채널: ${channel}`;
 
+    if (key === 'weeklyPoll') {
+      const p = settings.weeklyPoll;
+      const schedule = `매주 ${weekdayKo(p.dayOfWeek)}요일 ${p.time} · ${formatDuration(p.durationHours)} · ${p.allowMultiselect ? '복수 선택' : '단일 선택'}`;
+      return `${line}\n　${schedule}\n　질문: ${escapeMarkdown(p.question)}`;
+    }
     if (key === 'dailyNotice') {
       const preview = settings.dailyNotice.message.replace(/\n+/g, ' ⏎ ');
       return `${line}\n　시각: 매일 ${settings.dailyNotice.time} (한국 시간)\n　문구: ${escapeMarkdown(preview)}`;
@@ -304,4 +328,139 @@ export async function setDailyNotice(
     message,
     ...notes,
   ].join('\n');
+}
+
+/* ---------- 주간 투표 ---------- */
+
+export function formatDuration(hours: number): string {
+  const days = Math.floor(hours / 24);
+  const rest = hours % 24;
+  if (days === 0) return `${rest}시간`;
+  return rest === 0 ? `${days}일` : `${days}일 ${rest}시간`;
+}
+
+/** 시작일·시각 + 기간 → "11.28 (토) 15:00" */
+function formatPollEnd(baseDate: string, time: string, durationHours: number): string {
+  const total = timeToMinutes(time) + durationHours * 60;
+  const endDate = addDays(baseDate, Math.floor(total / 1440));
+  const minutes = total % 1440;
+  const hh = String(Math.floor(minutes / 60)).padStart(2, '0');
+  const mm = String(minutes % 60).padStart(2, '0');
+  return `${formatKoreanShortDate(endDate)} ${hh}:${mm}`;
+}
+
+export interface WeeklyPollInput {
+  dayOfWeek: number | null;
+  time: string | null;
+  question: string | null;
+  /** "|" 로 구분 */
+  answers: string | null;
+  durationDays: number | null;
+  allowMultiselect: boolean | null;
+  /** \n = 줄바꿈, "기본" = 기본 문구, "없음" = 문구 없이 투표만 */
+  message: string | null;
+}
+
+type PollPatch = Partial<GuildSettings['weeklyPoll']>;
+
+function buildPollPatch(input: WeeklyPollInput): { ok: true; patch: PollPatch } | { ok: false; reason: string } {
+  const patch: PollPatch = {};
+
+  if (input.dayOfWeek !== null) patch.dayOfWeek = input.dayOfWeek;
+
+  if (input.time !== null) {
+    const time = parseNoticeTime(input.time);
+    if (!time) return { ok: false, reason: '시각은 24시간 형식으로 입력해 주세요. 예: `15:00`' };
+    patch.time = time;
+  }
+
+  if (input.question !== null) {
+    const question = input.question.trim();
+    if (question.length === 0) return { ok: false, reason: '질문을 입력해 주세요.' };
+    // {date+N}은 펼치면 "11.21 (토)" 길이가 되므로 펼친 뒤 길이로 확인
+    if (renderPollQuestionLength(question) > POLL_QUESTION_MAX) {
+      return { ok: false, reason: `질문은 ${POLL_QUESTION_MAX}자 이내로 입력해 주세요.` };
+    }
+    patch.question = question;
+  }
+
+  if (input.answers !== null) {
+    const answers = [...new Set(input.answers.split('|').map((a) => a.trim()).filter((a) => a.length > 0))];
+    if (answers.length === 0) return { ok: false, reason: '선택지를 1개 이상 입력해 주세요. `|`로 구분해요.' };
+    if (answers.length > POLL_ANSWERS_MAX) return { ok: false, reason: `선택지는 최대 ${POLL_ANSWERS_MAX}개예요.` };
+    const tooLong = answers.find((a) => a.length > POLL_ANSWER_MAX);
+    if (tooLong) return { ok: false, reason: `선택지는 ${POLL_ANSWER_MAX}자 이내로 입력해 주세요: "${tooLong}"` };
+    patch.answers = answers;
+  }
+
+  if (input.durationDays !== null) patch.durationHours = input.durationDays * 24;
+  if (input.allowMultiselect !== null) patch.allowMultiselect = input.allowMultiselect;
+
+  if (input.message !== null) {
+    const raw = input.message.trim();
+    const message =
+      raw === '기본' ? DEFAULT_WEEKLY_POLL.message : raw === '없음' ? '' : raw.replace(/\\n/g, '\n').trim();
+    if (message.length > MAX_POLL_MESSAGE_LENGTH) {
+      return { ok: false, reason: `문구는 ${MAX_POLL_MESSAGE_LENGTH}자 이내로 입력해 주세요.` };
+    }
+    patch.message = message;
+  }
+
+  return { ok: true, patch };
+}
+
+function renderPollQuestionLength(question: string): number {
+  return question.replace(/\{date(?:\+\d{1,2})?\}/g, '12.31 (일)').length;
+}
+
+function describePoll(poll: GuildSettings['weeklyPoll'], baseDate: string, channelId: string | null): string {
+  const lines = [
+    `**일정**: 매주 ${weekdayKo(poll.dayOfWeek)}요일 ${poll.time} (한국 시간)`,
+    `**다음 투표**: ${formatKoreanShortDate(baseDate)} ${poll.time} → 마감 ${formatPollEnd(baseDate, poll.time, poll.durationHours)} (${formatDuration(poll.durationHours)})`,
+    `**복수 선택**: ${poll.allowMultiselect ? '허용' : '안 함'}`,
+    '',
+    `**질문**: ${renderPollQuestion(poll, baseDate)}`,
+    ...poll.answers.map((a, i) => `　${i + 1}. ${a}`),
+  ];
+  const message = renderPollMessage(poll, baseDate, channelId ?? '0');
+  lines.push('', '**함께 보낼 문구**', message.length > 0 ? message : '(없음 — 투표만)');
+  return lines.join('\n');
+}
+
+/** 하나라도 바꾸면 쓰기 1회, 아무것도 안 넣으면 현재 설정 미리보기 */
+export async function setWeeklyPoll(guild: Guild, input: WeeklyPollInput): Promise<string> {
+  const result = buildPollPatch(input);
+  if (!result.ok) return `❌ ${result.reason}`;
+
+  const current = getGuildSettings(guild.id).weeklyPoll;
+  const changed = Object.keys(result.patch).length > 0;
+  const scheduleChanged =
+    (result.patch.dayOfWeek !== undefined && result.patch.dayOfWeek !== current.dayOfWeek) ||
+    (result.patch.time !== undefined && result.patch.time !== current.time);
+
+  if (changed) {
+    // 요일·시각을 바꾸면 같은 날 새 시각에 다시 보낼 수 있게 기록 초기화
+    await updateGuildSettings(guild.id, {
+      weeklyPoll: { ...result.patch, ...(scheduleChanged ? { lastSentDate: null } : {}) },
+    });
+  }
+
+  const merged = { ...current, ...result.patch };
+  const notes: string[] = [];
+  if (!merged.enabled) notes.push('ℹ️ 주간 투표가 꺼져 있어요. `/설정 기능`으로 켜 주세요.');
+  if (!merged.channelId) notes.push('ℹ️ 투표 채널이 지정되지 않았어요. `/설정 채널`로 지정해 주세요.');
+
+  return [
+    changed ? '✅ 주간 투표를 저장했어요.' : '📋 현재 주간 투표 설정이에요.',
+    describePoll(merged, nextPollDate(merged), merged.channelId),
+    ...(notes.length > 0 ? ['', ...notes] : []),
+  ].join('\n');
+}
+
+/** 지금 바로 1시간짜리 테스트 투표 (멘션 없음, 전송 기록 안 남김) */
+export async function testWeeklyPoll(guild: Guild): Promise<string> {
+  const result = await sendWeeklyPoll(guild, nextPollDate(getGuildSettings(guild.id).weeklyPoll), { test: true });
+  return result.ok
+    ? '✅ 테스트 투표를 보냈어요. (1시간 진행, @everyone 알림 없음) 확인 후 지워도 돼요.'
+    : `❌ ${result.reason}`;
 }

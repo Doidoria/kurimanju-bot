@@ -15,6 +15,8 @@ import {
   buildWelcomePreview,
   setWelcomeBackground,
   setDailyNotice,
+  setWeeklyPoll,
+  testWeeklyPoll,
   setWelcomeMessage,
   toggleEmojiExcludedChannel,
 } from '../services/settingsService';
@@ -26,7 +28,10 @@ import {
   isBackgroundStyle,
   isFeatureKey,
   MAX_DAILY_NOTICE_LENGTH,
+  MAX_POLL_MESSAGE_LENGTH,
   MAX_WELCOME_MESSAGE_LENGTH,
+  POLL_DURATION_MAX_HOURS,
+  POLL_QUESTION_MAX,
   type FeatureKey,
 } from '../services/settingsSchema';
 
@@ -184,6 +189,88 @@ const settings: Command = {
     )
     .addSubcommand((sub) =>
       sub
+        .setName('weekly-poll')
+        .setNameLocalizations({ ko: '주간투표' })
+        .setDescription('Set the weekly poll (all empty = show current)')
+        .setDescriptionLocalizations({ ko: '주간 투표 설정 (모두 비우면 현재 설정·다음 투표 미리보기)' })
+        .addIntegerOption((opt) =>
+          opt
+            .setName('day')
+            .setNameLocalizations({ ko: '요일' })
+            .setDescription('Day of week (KST)')
+            .setDescriptionLocalizations({ ko: '투표를 올릴 요일' })
+            .setRequired(false)
+            .addChoices(
+              ...['일', '월', '화', '수', '목', '금', '토'].map((ko, value) => ({
+                name: ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'][value] ?? ko,
+                name_localizations: { ko: `${ko}요일` },
+                value,
+              })),
+            ),
+        )
+        .addStringOption((opt) =>
+          opt
+            .setName('time')
+            .setNameLocalizations({ ko: '시각' })
+            .setDescription('24h KST, e.g. 15:00')
+            .setDescriptionLocalizations({ ko: '한국 시간 24시간 형식, 예: 15:00' })
+            .setMaxLength(5)
+            .setRequired(false),
+        )
+        .addStringOption((opt) =>
+          opt
+            .setName('question')
+            .setNameLocalizations({ ko: '질문' })
+            .setDescription('{date+6} = posting date + 6 days, e.g. 11.21 (Sat)')
+            .setDescriptionLocalizations({ ko: '{date+6} = 투표 올리는 날 +6일 (예: 11.21 (토))' })
+            .setMaxLength(POLL_QUESTION_MAX)
+            .setRequired(false),
+        )
+        .addStringOption((opt) =>
+          opt
+            .setName('answers')
+            .setNameLocalizations({ ko: '선택지' })
+            .setDescription('Separate with |, up to 10')
+            .setDescriptionLocalizations({ ko: '| 로 구분, 최대 10개 (예: 19:00 ~ 20:30|20:30 ~ 22:00)' })
+            .setRequired(false),
+        )
+        .addIntegerOption((opt) =>
+          opt
+            .setName('days')
+            .setNameLocalizations({ ko: '기간' })
+            .setDescription('Poll duration in days (1-32)')
+            .setDescriptionLocalizations({ ko: '투표 진행 기간 (일, 1~32)' })
+            .setMinValue(1)
+            .setMaxValue(POLL_DURATION_MAX_HOURS / 24)
+            .setRequired(false),
+        )
+        .addBooleanOption((opt) =>
+          opt
+            .setName('multiselect')
+            .setNameLocalizations({ ko: '복수선택' })
+            .setDescription('Allow multiple answers')
+            .setDescriptionLocalizations({ ko: '여러 개 선택 허용' })
+            .setRequired(false),
+        )
+        .addStringOption((opt) =>
+          opt
+            .setName('message')
+            .setNameLocalizations({ ko: '문구' })
+            .setDescription('\\n = line break, {channel}, "기본" = default, "없음" = none')
+            .setDescriptionLocalizations({ ko: '\\n 줄바꿈, {channel} 투표 채널, "기본" 기본 문구, "없음" 투표만' })
+            .setMaxLength(MAX_POLL_MESSAGE_LENGTH)
+            .setRequired(false),
+        ),
+    )
+    .addSubcommand((sub) =>
+      sub
+        .setName('weekly-poll-test')
+        .setNameLocalizations({ ko: '주간투표테스트' })
+        .setDescription('Post a 1-hour test poll now (no @everyone ping)')
+        .setDescriptionLocalizations({ ko: '지금 1시간짜리 테스트 투표 보내기 (@everyone 알림 없음)' }),
+    )
+    .addSubcommand((sub) =>
+      sub
         .setName('welcome-preview')
         .setNameLocalizations({ ko: '환영미리보기' })
         .setDescription('Preview the welcome message with yourself')
@@ -268,6 +355,28 @@ const settings: Command = {
         content: await setDailyNotice(interaction.guild, time, message),
         allowedMentions: { parse: [] },
       });
+      return;
+    }
+
+    if (sub === 'weekly-poll') {
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+      const content = await setWeeklyPoll(interaction.guild, {
+        dayOfWeek: interaction.options.getInteger('day', false),
+        time: interaction.options.getString('time', false),
+        question: interaction.options.getString('question', false),
+        answers: interaction.options.getString('answers', false),
+        durationDays: interaction.options.getInteger('days', false),
+        allowMultiselect: interaction.options.getBoolean('multiselect', false),
+        message: interaction.options.getString('message', false),
+      });
+      // 미리보기에 @everyone이 있어도 알림이 가지 않도록
+      await interaction.editReply({ content, allowedMentions: { parse: [] } });
+      return;
+    }
+
+    if (sub === 'weekly-poll-test') {
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+      await interaction.editReply(await testWeeklyPoll(interaction.guild));
       return;
     }
 

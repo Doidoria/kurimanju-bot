@@ -1,5 +1,5 @@
 import { PermissionFlagsBits, type Client, type Guild } from 'discord.js';
-import { seoulDateString, seoulMinutesOfDay } from '../lib/time';
+import { dueDate } from '../lib/time';
 import { getGuildSettings, updateGuildSettings } from './guildSettings';
 
 /**
@@ -11,25 +11,12 @@ import { getGuildSettings, updateGuildSettings } from './guildSettings';
  */
 
 const CHECK_INTERVAL_MS = 20_000;
-const SEND_WINDOW_MINUTES = 5;
 
 let timer: NodeJS.Timeout | null = null;
 
 /** 설정 문서 반영 전 중복 전송을 막는 메모리 기록 (guildId → 날짜) */
 const sentToday = new Map<string, string>();
 const sending = new Set<string>();
-
-function toMinutes(time: string): number {
-  const [h, m] = time.split(':').map(Number);
-  return (h ?? 0) * 60 + (m ?? 0);
-}
-
-/** 지정 시각 이후 5분 안이면 "그 시각이 속한 날짜", 아니면 null (자정을 넘는 경우 포함) */
-export function dueDate(time: string, now: Date): string | null {
-  const elapsed = (seoulMinutesOfDay(now) - toMinutes(time) + 1440) % 1440;
-  if (elapsed >= SEND_WINDOW_MINUTES) return null;
-  return seoulDateString(new Date(now.getTime() - elapsed * 60_000));
-}
 
 /** @everyone/@here가 있을 때만 전체 멘션 허용 (역할·유저 멘션은 막음) */
 export function noticeAllowedMentions(message: string): { parse: ('everyone')[] } {
