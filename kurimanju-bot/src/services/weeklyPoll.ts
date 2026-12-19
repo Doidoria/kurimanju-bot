@@ -27,7 +27,12 @@ const TEST_DURATION_HOURS = 1;
 type PollSettings = GuildSettings['weeklyPoll'];
 
 let timer: NodeJS.Timeout | null = null;
-const sentDates = new Map<string, string>();
+/** 설정 문서 반영 전 중복 전송을 막는 메모리 기록 (guildId → "날짜 시각") — 요일·시각을 바꾸면 같은 날 다시 보낼 수 있음 */
+const sentKeys = new Map<string, string>();
+
+function sentKey(date: string, time: string): string {
+  return `${date} ${time}`;
+}
 const sending = new Set<string>();
 
 /** {date}, {date+N} → 기준일(+N일)을 "11.21 (토)"로 */
@@ -104,7 +109,7 @@ export async function sendWeeklyPoll(
   }
 
   if (!options.test) {
-    sentDates.set(guild.id, baseDate);
+    sentKeys.set(guild.id, sentKey(baseDate, weeklyPoll.time));
     await updateGuildSettings(guild.id, { weeklyPoll: { lastSentDate: baseDate } });
   }
 
@@ -122,7 +127,7 @@ function tick(client: Client): void {
 
     const date = dueDate(weeklyPoll.time, now);
     if (!date || weekdayOf(date) !== weeklyPoll.dayOfWeek) continue;
-    if (weeklyPoll.lastSentDate === date || sentDates.get(guild.id) === date) continue;
+    if (weeklyPoll.lastSentDate === date || sentKeys.get(guild.id) === sentKey(date, weeklyPoll.time)) continue;
     if (sending.has(guild.id)) continue;
 
     sending.add(guild.id);
